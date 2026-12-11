@@ -9,3 +9,6 @@ __pycache__/
 .ruff_cache/
 .pytest_cache/
 .venv/
+
+# Local run logs (quickstart, soak); never commit them
+*.log

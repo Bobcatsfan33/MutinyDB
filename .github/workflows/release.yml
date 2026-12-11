@@ -14,7 +14,7 @@ env:
 jobs:
   verify:
     name: release contract
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
@@ -39,7 +39,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # One archive per platform the installer resolves: linux-x86_64, linux-aarch64,
+        # darwin-arm64, darwin-x86_64. Native runners only, so no cross-compilation toolchain.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -67,10 +69,12 @@ jobs:
   container:
     name: multi-architecture container
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435
@@ -89,6 +93,7 @@ jobs:
             type=match,pattern=mutinydb-v(\d+\.\d+)\.\d+,group=1
             type=raw,value=edge,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
       - uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83
+        id: build
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -97,20 +102,85 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        if: startsWith(github.ref, 'refs/tags/')
+      - name: keylessly sign the image digest
+        if: startsWith(github.ref, 'refs/tags/')
+        run: cosign sign --yes "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/mutinydb@${{ steps.build.outputs.digest }}"
+      - name: publish GitHub build provenance
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/mutinydb
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
   github-release:
     name: GitHub release
     if: startsWith(github.ref, 'refs/tags/')
     needs: [binaries, container]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      # download-artifact lists the run's artifacts through the REST API when no `name` is
+      # given. Job-level permissions REPLACE the workflow default, so without this the list
+      # call has no scope. The mutinydb-v0.1.0 release failed on exactly this step and cut no
+      # release; its logs are past retention, so this is belt-and-braces rather than a proven
+      # root cause, and the aggregate-checksums step below now fails loudly either way.
+      actions: read
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           path: dist
           merge-multiple: true
+      - name: aggregate checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum mutinydb-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          # The installer needs every platform it maps; fail the release, not the user.
+          for p in linux-x86_64 linux-aarch64 darwin-arm64 darwin-x86_64; do
+            grep -q " mutinydb-${p}.tar.gz$" SHA256SUMS || { echo "::error::missing mutinydb-${p}.tar.gz"; exit 1; }
+          done
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: keylessly sign SHA256SUMS
+        working-directory: dist
+        run: cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+      - name: publish GitHub build provenance for the archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
       - uses: softprops/action-gh-release@72f2c25fcb47643c292f7107632f7a47c1df5cd8
         with:
           generate_release_notes: true
-          files: dist/*
+          fail_on_unmatched_files: true
+          files: |
+            dist/mutinydb-*.tar.gz
+            dist/mutinydb-*.sha256
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sigstore.json
+
+  installer-smoke:
+    name: installer smoke (${{ matrix.os }})
+    needs: github-release
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: the README one-liner installs the release that was just published
+        env:
+          MUTINYDB_INSTALL_DIR: ${{ runner.temp }}/bin
+          MUTINYDB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          MUTINYDB_VERSION="${GITHUB_REF_NAME#mutinydb-v}" sh scripts/install.sh
+          test -x "${MUTINYDB_INSTALL_DIR}/mutinyd"
