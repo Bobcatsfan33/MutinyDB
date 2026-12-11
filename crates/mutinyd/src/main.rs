@@ -108,7 +108,17 @@ fn init(args: &[String]) -> Result<(), String> {
 
 fn serve(config_path: &str) -> Result<(), String> {
     let config = Config::from_path(std::path::Path::new(config_path)).map_err(|e| e.to_string())?;
-    let server = MutinyServer::bind(&config).map_err(|e| e.to_string())?;
+    // The platform's stop signal (docker stop, Kubernetes/Knative/Cloud Run scale-down, Ctrl-C)
+    // becomes a graceful fleet-wide sleep, so the next process wakes every tenant bounded from
+    // its checkpoint instead of through crash replay.
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        signal_hook::flag::register(signal, std::sync::Arc::clone(&terminate))
+            .map_err(|error| format!("could not install the signal handler: {error}"))?;
+    }
+    let server = MutinyServer::bind(&config)
+        .map_err(|e| e.to_string())?
+        .with_termination_flag(terminate);
     let address = server.address().map_err(|e| e.to_string())?;
     eprintln!("{}", banner());
     // The bound address on stdout, so a harness that started us on port 0 can read it.

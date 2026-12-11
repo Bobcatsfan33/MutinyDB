@@ -27,6 +27,9 @@ mutiny-semantic = { path = "../mutiny-semantic" }
 mutiny-taint = { path = "../mutiny-taint" }
 mutiny-trust = { path = "../mutiny-trust" }
 prism-types.workspace = true
+# SIGTERM/SIGINT -> graceful fleet-wide sleep (docs/SERVERLESS.md). Its safe `flag` API only;
+# the workspace's forbid(unsafe_code) still holds for every MutinyDB crate.
+signal-hook = { version = "0.3", default-features = false }
 schweep-log.workspace = true
 schweep-memo.workspace = true
 schweep-plan.workspace = true

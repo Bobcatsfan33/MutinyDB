@@ -1,0 +1,84 @@
+# MutinyDB on Knative Serving: scale to zero, phase S1 (docs/SERVERLESS.md).
+#
+# One writer per data volume: maxScale stays 1 and the data lives on a PVC. Knative scales the
+# revision to zero after its idle window and sends SIGTERM, which mutinyd turns into a graceful
+# fleet-wide sleep; the next request starts a pod that wakes tenants bounded from checkpoints.
+# Set idle_sleep_secs below Knative's scale-to-zero window so tenants are already asleep when
+# the pod stops. Leave exit_after_idle_secs at 0 here: Knative owns the pod lifetime.
+#
+# Requires Knative features: kubernetes.podspec-persistent-volume-claim and
+# kubernetes.podspec-persistent-volume-write (config-features ConfigMap). During a revision
+# rollout the new pod is refused by mutinyd's data-directory lock until the old pod has drained;
+# it restarts and then serves, so there is never a second writer.
+#
+# Apply:  kubectl apply -f knative-service.yaml
+# Secret: kubectl create secret generic mutinydb-operator --from-literal=token="$(openssl rand -hex 32)"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mutinydb-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mutinydb-config
+data:
+  # operator_token is injected from the Secret at start (see the container args below).
+  mutinydb.template.json: |
+    {
+      "listen": "0.0.0.0:7654",
+      "operator_token": "__OPERATOR_TOKEN__",
+      "data_dir": "/data",
+      "embedding": {"dim": 16, "version": "mutiny-v0.1"},
+      "serverless": {"idle_sleep_secs": 30, "exit_after_idle_secs": 0},
+      "tenants": [{
+        "name": "agent",
+        "tables": [{
+          "name": "memory",
+          "columns": [["memory_id","utf8"],["branch","utf8"],["body","utf8"],
+                      ["cost_micros","int64"],["error","bool"],["event_time","int64"]],
+          "key_column": "memory_id", "branch_column": "branch", "plane": "memory"
+        }]
+      }]
+    }
+---
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: mutinydb
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/min-scale: "0"
+        autoscaling.knative.dev/max-scale: "1"          # single writer per volume (S1)
+        autoscaling.knative.dev/scale-to-zero-pod-retention-period: "60s"
+    spec:
+      # Room for the fleet-wide sleep (drain + compact + checkpoint) after SIGTERM.
+      timeoutSeconds: 300
+      containers:
+        - image: ghcr.io/bobcatsfan33/mutinydb:0.1   # pin a digest in production
+          ports:
+            - containerPort: 7654
+          command: ["/bin/sh", "-c"]
+          args:
+            - sed "s/__OPERATOR_TOKEN__/${OPERATOR_TOKEN}/" /config/mutinydb.template.json > /tmp/mutinydb.json && exec mutinyd /tmp/mutinydb.json
+          env:
+            - name: OPERATOR_TOKEN
+              valueFrom:
+                secretKeyRef: {name: mutinydb-operator, key: token}
+          readinessProbe:
+            httpGet: {path: /metrics, port: 7654}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: config, mountPath: /config, readOnly: true}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: mutinydb-data}
+        - name: config
+          configMap: {name: mutinydb-config}
