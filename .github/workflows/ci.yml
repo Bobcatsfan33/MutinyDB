@@ -296,6 +296,22 @@ jobs:
       - name: Prove the fleet simulation at PR scale (the 10k run is nightly, under a cgroup)
         run: M7_SIM_TENANTS=120 cargo test -p mutinyd --locked --test m7_fleet_sim -- --nocapture
 
+  s1-serverless:
+    name: S1 serverless — idle sleep, idle exit, SIGTERM drain, exactly-once re-dispatch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      # This gate already runs inside `cargo test --workspace`. It gets its own named job for
+      # the same reason M6-M8 do: a phase in docs/SERVERLESS.md is done when its gate is
+      # green, so the gate has to be legible in the checks list rather than buried in a
+      # workspace run.
+      - name: Prove the S1 gate (sleep, exit, drain, exactly-once across forced sleeps)
+        run: cargo test -p mutinyd --locked --test serverless_gate -- --nocapture
+
   m8-maintenance:
     name: M8 maintenance — awake compaction, seam crashes, fail-closed replay, teeth (issue 12)
     runs-on: ubuntu-latest

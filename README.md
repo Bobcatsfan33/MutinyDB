@@ -224,6 +224,19 @@ Public clients live in [`sdk/python`](sdk/python) and [`sdk/typescript`](sdk/typ
 machine-readable HTTP contract is [`docs/openapi-v0.1.yaml`](docs/openapi-v0.1.yaml). Agent
 frameworks can use MCP over stdio or `POST /v1/<tenant>/mcp` without an SDK.
 
+## Serverless: scale to zero
+
+Tenants sleep when idle and wake on their next request, bounded from a checkpoint (M7). With
+`"serverless": {"idle_sleep_secs": 300, "exit_after_idle_secs": 600}` in the config, idle
+tenants sleep by themselves and an idle `mutinyd` exits 0. SIGTERM drains every tenant, so
+Knative, KEDA, Cloud Run, ECS and systemd can scale MutinyDB to zero without crash replay.
+
+Requests that race a sleep are re-dispatched, never dropped or applied twice, and
+`crates/mutinyd/tests/serverless_gate.rs` proves it.
+
+[docs/SERVERLESS.md](docs/SERVERLESS.md) has the contract, the Knative manifest and the S2/S3
+roadmap: stateless compute over object storage, then ephemeral disks.
+
 ## Run the flagship in five minutes
 
 One build, one container, and the whole thesis: ingest, a standing query that stays current

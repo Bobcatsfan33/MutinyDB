@@ -16,7 +16,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// One parsed request: method, path, query, body, and the bearer token if any. A fork of the
 /// parent wire reader that additionally captures `Authorization` — the operator door's key.
@@ -166,6 +166,10 @@ pub enum Reply {
     Text(String),
     Bytes(Vec<u8>),
     Json(serde_json::Value),
+    /// The job was **not executed**: it was queued behind a sleep, and the worker that would
+    /// have run it is closed. The admission boundary dispatches it again (which wakes the
+    /// tenant). Never sent for a job that ran, so a re-dispatch can never double-apply.
+    Rerun,
 }
 
 type JobResult = Result<Reply, (ErrorKind, String)>;
@@ -193,6 +197,8 @@ struct TenantRuntime {
     config: TenantConfig,
     quota: QuotaWindow,
     live: Option<SyncSender<Job>>,
+    /// Last admitted request (or wake). The idle reaper sleeps tenants idle past the budget.
+    last_active: Instant,
 }
 
 struct Fleet {
@@ -202,9 +208,94 @@ struct Fleet {
     embedding: crate::config::EmbeddingConfig,
     checkpoint_every: u64,
     metrics: Arc<Metrics>,
+    /// Per-tenant lifecycle lock: a sleep holds it from drain to `live = None`, and a wake takes
+    /// it before opening the plane, so one tenant directory is never open twice. Lock order:
+    /// transition, then `tenants`, then `registry`.
+    transitions: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Fleet {
+    fn transition_lock(&self, name: &str) -> Arc<Mutex<()>> {
+        let mut map = match self.transitions.lock() {
+            Ok(map) => map,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Arc::clone(map.entry(name.to_owned()).or_default())
+    }
+
+    fn resident_count(&self) -> usize {
+        self.tenants
+            .lock()
+            .map(|tenants| tenants.values().filter(|t| t.live.is_some()).count())
+            .unwrap_or(0)
+    }
+
+    /// Graceful fleet-wide sleep (operator `/shutdown`, SIGTERM): every resident tenant drains,
+    /// compacts and checkpoints, so the next process wakes bounded.
+    fn sleep_all(&self) -> String {
+        let names: Vec<String> = self
+            .tenants
+            .lock()
+            .map(|tenants| {
+                tenants
+                    .iter()
+                    .filter(|(_, t)| t.live.is_some())
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut report = String::new();
+        for name in names {
+            match self.sleep_tenant(&name) {
+                Ok(drained) => report.push_str(&format!("tenant {name}\n{drained}")),
+                Err((_, message)) => {
+                    report.push_str(&format!("tenant {name} sleep failed: {message}\n"));
+                }
+            }
+        }
+        report
+    }
+
+    /// The idle reaper's step: sleep every resident tenant idle for at least `idle`. The idle
+    /// test is repeated under the tenant's transition lock, so a request that arrived since the
+    /// scan keeps its tenant awake.
+    fn sleep_idle(&self, idle: Duration) -> usize {
+        let candidates: Vec<String> = self
+            .tenants
+            .lock()
+            .map(|tenants| {
+                tenants
+                    .iter()
+                    .filter(|(_, t)| t.live.is_some() && t.last_active.elapsed() >= idle)
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut slept = 0;
+        for name in candidates {
+            let lock = self.transition_lock(&name);
+            let _transition = match lock.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let still_idle = self
+                .tenants
+                .lock()
+                .ok()
+                .and_then(|tenants| {
+                    tenants
+                        .get(&name)
+                        .map(|t| t.live.is_some() && t.last_active.elapsed() >= idle)
+                })
+                .unwrap_or(false);
+            if still_idle && self.sleep_tenant_locked(&name).is_ok() {
+                slept += 1;
+                self.metrics.inc("mutiny_fleet_idle_sleeps_total");
+                trace("fleet_idle_sleep", &[("tenant", name.clone())]);
+            }
+        }
+        slept
+    }
     fn publish_gauges(&self) {
         let (registered, resident) = self
             .tenants
@@ -224,6 +315,32 @@ impl Fleet {
     /// Wake-on-delta's engine: return the tenant's live queue, waking it if it sleeps. Wakes are
     /// serialized fleet-wide (single-flight) — stated in docs/M7-FLEET.md.
     fn ensure_awake(&self, name: &str) -> Result<SyncSender<Job>, (ErrorKind, String)> {
+        // Fast path: resident. No lifecycle lock, so serving never waits on another tenant.
+        {
+            let tenants = self
+                .tenants
+                .lock()
+                .map_err(|_| (ErrorKind::Internal, "fleet lock poisoned".to_owned()))?;
+            match tenants.get(name) {
+                None => return Err((ErrorKind::NotFound, format!("unknown tenant {name:?}"))),
+                Some(runtime) => {
+                    if let Some(sender) = &runtime.live {
+                        return Ok(sender.clone());
+                    }
+                }
+            }
+        }
+        // Wake path: never while this tenant's sleep is still closing its plane.
+        let lock = self.transition_lock(name);
+        let _transition = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.ensure_awake_locked(name)
+    }
+
+    /// `ensure_awake` with the caller holding `name`'s transition lock.
+    fn ensure_awake_locked(&self, name: &str) -> Result<SyncSender<Job>, (ErrorKind, String)> {
         let mut tenants = self
             .tenants
             .lock()
@@ -267,6 +384,7 @@ impl Fleet {
             worker(plane, receiver, &name_owned, &worker_metrics);
         });
         runtime.live = Some(sender.clone());
+        runtime.last_active = Instant::now();
         self.metrics.inc(&format!(
             "mutiny_fleet_wakes_total{{path=\"{}\"}}",
             match state {
@@ -292,10 +410,21 @@ impl Fleet {
 
     /// Sleep one tenant: drain (queue order), compact, checkpoint, close. Idempotent.
     fn sleep_tenant(&self, name: &str) -> Result<String, (ErrorKind, String)> {
+        let lock = self.transition_lock(name);
+        let _transition = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.sleep_tenant_locked(name)
+    }
+
+    /// `sleep_tenant` with the caller holding `name`'s transition lock. `live` is cleared before
+    /// the lock is released, so no wake can open the directory while this sleep still owns it.
+    fn sleep_tenant_locked(&self, name: &str) -> Result<String, (ErrorKind, String)> {
         // A registered-but-not-resident tenant is first woken so it can sleep WITH a checkpoint —
         // the contract records asleep rows as bounded-wakeable, and a row without a checkpoint
         // must never claim to be.
-        let sender = self.ensure_awake(name)?;
+        let sender = self.ensure_awake_locked(name)?;
         let (reply_sender, reply_receiver) = sync_channel::<JobResult>(1);
         sender
             .send(Job::Sleep {
@@ -363,6 +492,7 @@ impl Fleet {
                 quota: QuotaWindow::new(config.quota),
                 config,
                 live: None,
+                last_active: Instant::now(),
             },
         );
         drop(registry);
@@ -374,6 +504,11 @@ impl Fleet {
     /// Removal is teardown with byte accounting (the M5 rewind discipline, fleet edition):
     /// worker stopped, directory deleted, registry row gone. Returns the bytes freed.
     fn remove_tenant(&self, name: &str) -> Result<u64, (ErrorKind, String)> {
+        let lock = self.transition_lock(name);
+        let _transition = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let mut tenants = self
             .tenants
             .lock()
@@ -452,10 +587,42 @@ pub struct MutinyServer {
     metrics: Arc<Metrics>,
     operator_token: String,
     running: Arc<AtomicBool>,
+    serverless: crate::config::ServerlessConfig,
+    terminate: Option<Arc<AtomicBool>>,
+    /// Exclusive OS lock on `<data_dir>/.mutinyd.lock`, held for the server's lifetime: a second
+    /// `mutinyd` on the same data directory (an overlapping rollout, a stray restart) is refused
+    /// instead of becoming a second writer. Released by the OS if the process dies.
+    _data_dir_lock: std::fs::File,
 }
 
 impl MutinyServer {
     pub fn bind(config: &Config) -> Result<MutinyServer, PlaneError> {
+        std::fs::create_dir_all(&config.data_dir).map_err(|e| {
+            PlaneError::Internal(format!("data_dir {}: {e}", config.data_dir.display()))
+        })?;
+        let lock_path = config.data_dir.join(".mutinyd.lock");
+        let data_dir_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| PlaneError::Internal(format!("{}: {e}", lock_path.display())))?;
+        match data_dir_lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(PlaneError::Internal(format!(
+                    "another mutinyd already serves {}: one writer per data directory \
+                     (docs/SERVERLESS.md)",
+                    config.data_dir.display()
+                )));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(PlaneError::Internal(format!(
+                    "{}: {e}",
+                    lock_path.display()
+                )));
+            }
+        }
         let listener = TcpListener::bind(&config.listen)
             .map_err(|e| PlaneError::Internal(format!("bind {}: {e}", config.listen)))?;
         let metrics = Arc::new(Metrics::default());
@@ -469,6 +636,7 @@ impl MutinyServer {
                     quota: QuotaWindow::new(row.config.quota),
                     config: row.config.clone(),
                     live: None,
+                    last_active: Instant::now(),
                 },
             );
         }
@@ -479,6 +647,7 @@ impl MutinyServer {
             embedding: config.embedding.clone(),
             checkpoint_every: config.checkpoint_every,
             metrics: Arc::clone(&metrics),
+            transitions: Mutex::new(BTreeMap::new()),
         });
         fleet.publish_gauges();
         Ok(MutinyServer {
@@ -487,6 +656,9 @@ impl MutinyServer {
             metrics,
             operator_token: config.operator_token.clone(),
             running: Arc::new(AtomicBool::new(true)),
+            serverless: config.serverless,
+            terminate: None,
+            _data_dir_lock: data_dir_lock,
         })
     }
 
@@ -506,9 +678,30 @@ impl MutinyServer {
         Arc::clone(&self.running)
     }
 
+    /// A flag that, once set (the binary wires SIGTERM/SIGINT to it), makes the server sleep
+    /// every resident tenant and return from `serve` — the platform's stop signal becomes the
+    /// same graceful drain as operator `/shutdown`.
+    #[must_use]
+    pub fn with_termination_flag(mut self, flag: Arc<AtomicBool>) -> MutinyServer {
+        self.terminate = Some(flag);
+        self
+    }
+
     /// Serve until `/shutdown` (operator). Tenants wake on demand — including on the first
     /// request after a restart, which is how a crashed mutinyd recovers its fleet lazily.
+    /// With `serverless` configured, idle tenants sleep and an idle process exits (docs/SERVERLESS.md).
     pub fn serve(self) -> Result<(), PlaneError> {
+        let address = self.address()?;
+        let lifecycle_needed = self.serverless.idle_sleep_secs > 0 || self.terminate.is_some();
+        if lifecycle_needed {
+            let fleet = Arc::clone(&self.fleet);
+            let running = Arc::clone(&self.running);
+            let terminate = self.terminate.clone();
+            let serverless = self.serverless;
+            std::thread::spawn(move || {
+                lifecycle(&fleet, &running, terminate.as_deref(), serverless, address);
+            });
+        }
         while self.running.load(Ordering::SeqCst) {
             let (stream, _) = match self.listener.accept() {
                 Ok(pair) => pair,
@@ -553,36 +746,15 @@ fn handle_connection(
             );
             return;
         }
+        let mut stop_after_reply = false;
         let answer: Result<String, (ErrorKind, String)> =
             match (request.method.as_str(), request.path.as_str()) {
                 ("POST", "/shutdown") => {
                     // Graceful shutdown = fleet-wide sleep: every resident tenant drains,
-                    // compacts, and checkpoints, so the restart wakes bounded.
-                    let names: Vec<String> = fleet
-                        .tenants
-                        .lock()
-                        .map(|tenants| {
-                            tenants
-                                .iter()
-                                .filter(|(_, t)| t.live.is_some())
-                                .map(|(name, _)| name.clone())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let mut report = String::from("shutdown\n");
-                    for name in names {
-                        match fleet.sleep_tenant(&name) {
-                            Ok(drained) => report.push_str(&format!("tenant {name}\n{drained}")),
-                            Err((_, message)) => {
-                                report.push_str(&format!("tenant {name} sleep failed: {message}\n"))
-                            }
-                        }
-                    }
-                    running.store(false, Ordering::SeqCst);
-                    if let Ok(address) = stream.local_addr() {
-                        let _ = TcpStream::connect(address);
-                    }
-                    Ok(report)
+                    // compacts, and checkpoints, so the restart wakes bounded. The listener stops
+                    // only after this reply is written (below), so the caller always gets it.
+                    stop_after_reply = true;
+                    Ok(format!("shutdown\n{}", fleet.sleep_all()))
                 }
                 ("POST", "/fleet/register") => {
                     match serde_json::from_slice::<TenantConfig>(&request.body) {
@@ -649,6 +821,15 @@ fn handle_connection(
                 let _ = respond_error(&mut stream, kind, &message);
             }
         }
+        if stop_after_reply {
+            let address = stream.local_addr();
+            drop(stream);
+            running.store(false, Ordering::SeqCst);
+            // Unblock accept() so serve() observes the flag.
+            if let Ok(address) = address {
+                let _ = TcpStream::connect(address);
+            }
+        }
         return;
     }
 
@@ -705,24 +886,12 @@ fn handle_connection(
             let _ = respond_error(&mut stream, ErrorKind::Overloaded, &reason);
             return;
         }
+        runtime.last_active = Instant::now();
     }
 
-    // ---- wake-on-delta: an admitted request for a sleeping tenant wakes it --------------------
-    let sender = match fleet.ensure_awake(&tenant) {
-        Ok(sender) => sender,
-        Err((kind, message)) => {
-            let _ = respond_error(&mut stream, kind, &message);
-            return;
-        }
-    };
-
-    let (reply_sender, reply_receiver) = sync_channel::<JobResult>(1);
-    let job = if door == "mcp" {
+    let mcp_body = if door == "mcp" {
         match serde_json::from_slice::<serde_json::Value>(&request.body) {
-            Ok(value) => Job::Mcp {
-                request: value,
-                reply: reply_sender,
-            },
+            Ok(value) => Some(value),
             Err(error) => {
                 let _ = respond_error(
                     &mut stream,
@@ -733,63 +902,139 @@ fn handle_connection(
             }
         }
     } else {
-        Job::Http {
-            request: request.clone(),
-            door,
-            operator,
-            reply: reply_sender,
-        }
+        None
     };
 
+    // A job that lands behind a sleep (idle reaper, operator /fleet/sleep, SIGTERM) comes back
+    // as `Reply::Rerun` without having run, or finds the worker already closed; either way it is
+    // dispatched again, which wakes the tenant. Bounded so a tenant stuck asleep surfaces.
+    let deadline = Instant::now() + REDISPATCH_BUDGET;
+    loop {
+        // ---- wake-on-delta: an admitted request for a sleeping tenant wakes it ----------------
+        let sender = match fleet.ensure_awake(&tenant) {
+            Ok(sender) => sender,
+            Err((kind, message)) => {
+                let _ = respond_error(&mut stream, kind, &message);
+                return;
+            }
+        };
+        let (reply_sender, reply_receiver) = sync_channel::<JobResult>(1);
+        let job = match &mcp_body {
+            Some(value) => Job::Mcp {
+                request: value.clone(),
+                reply: reply_sender,
+            },
+            None => Job::Http {
+                request: request.clone(),
+                door,
+                operator,
+                reply: reply_sender,
+            },
+        };
+        let outcome = submit(&sender, job, reply_receiver, &tenant, door, metrics);
+        drop(sender);
+        match outcome {
+            Submitted::Answered(result) => {
+                answer(&mut stream, result, &tenant, door, metrics);
+                return;
+            }
+            Submitted::Overloaded => {
+                let _ = respond_error(
+                    &mut stream,
+                    ErrorKind::Overloaded,
+                    "the tenant's queue is full; retry",
+                );
+                return;
+            }
+            Submitted::Redispatch => {
+                if Instant::now() >= deadline {
+                    let _ = respond_error(
+                        &mut stream,
+                        ErrorKind::Internal,
+                        "the tenant kept sleeping under this request; retry",
+                    );
+                    return;
+                }
+                metrics.inc(&format!(
+                    "mutiny_redispatched_total{{tenant=\"{tenant}\",door=\"{door}\"}}"
+                ));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+/// How long one request may chase a tenant through sleeps before it is refused.
+const REDISPATCH_BUDGET: Duration = Duration::from_secs(60);
+
+enum Submitted {
+    Answered(JobResult),
+    Overloaded,
+    /// Not executed (queued behind a sleep, or the worker was already closed): dispatch again.
+    Redispatch,
+}
+
+fn submit(
+    sender: &SyncSender<Job>,
+    job: Job,
+    reply_receiver: Receiver<JobResult>,
+    tenant: &str,
+    door: &str,
+    metrics: &Arc<Metrics>,
+) -> Submitted {
     match sender.try_send(job) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => {
             metrics.inc(&format!(
                 "mutiny_refused_total{{tenant=\"{tenant}\",door=\"{door}\",kind=\"Overloaded\"}}"
             ));
-            let _ = respond_error(
-                &mut stream,
-                ErrorKind::Overloaded,
-                "the tenant's queue is full; retry",
-            );
-            return;
+            return Submitted::Overloaded;
         }
-        Err(TrySendError::Disconnected(_)) => {
-            let _ = respond_error(
-                &mut stream,
-                ErrorKind::Internal,
-                "the tenant worker is gone",
-            );
-            return;
-        }
+        // The worker closed after a sleep; the job never entered a queue.
+        Err(TrySendError::Disconnected(_)) => return Submitted::Redispatch,
     }
-    metrics.inc(&format!(
-        "mutiny_admitted_total{{tenant=\"{tenant}\",door=\"{door}\"}}"
-    ));
-
     match reply_receiver.recv() {
-        Ok(Ok(Reply::Text(text))) => {
-            let _ = respond(&mut stream, text.as_bytes());
+        Ok(Ok(Reply::Rerun)) => Submitted::Redispatch,
+        Ok(result) => {
+            metrics.inc(&format!(
+                "mutiny_admitted_total{{tenant=\"{tenant}\",door=\"{door}\"}}"
+            ));
+            Submitted::Answered(result)
         }
-        Ok(Ok(Reply::Bytes(bytes))) => {
-            let _ = respond(&mut stream, &bytes);
+        Err(_) => Submitted::Answered(Err((
+            ErrorKind::Internal,
+            "the worker dropped the job".to_owned(),
+        ))),
+    }
+}
+
+fn answer(
+    stream: &mut TcpStream,
+    result: JobResult,
+    tenant: &str,
+    door: &str,
+    metrics: &Arc<Metrics>,
+) {
+    match result {
+        Ok(Reply::Text(text)) => {
+            let _ = respond(stream, text.as_bytes());
         }
-        Ok(Ok(Reply::Json(value))) => {
-            let _ = respond(&mut stream, value.to_string().as_bytes());
+        Ok(Reply::Bytes(bytes)) => {
+            let _ = respond(stream, &bytes);
         }
-        Ok(Err((kind, message))) => {
+        Ok(Reply::Json(value)) => {
+            let _ = respond(stream, value.to_string().as_bytes());
+        }
+        // `submit` turns Rerun into a re-dispatch; reaching here would be a logic error.
+        Ok(Reply::Rerun) => {
+            let _ = respond_error(stream, ErrorKind::Internal, "the job was not executed");
+        }
+        Err((kind, message)) => {
             metrics.inc(&format!(
                 "mutiny_refused_total{{tenant=\"{tenant}\",door=\"{door}\",kind=\"{}\"}}",
                 kind.name()
             ));
-            let _ = respond_error(&mut stream, kind, &message);
-        }
-        Err(_) => {
-            let _ = respond_error(
-                &mut stream,
-                ErrorKind::Internal,
-                "the worker dropped the job",
-            );
+            let _ = respond_error(stream, kind, &message);
         }
     }
 }
@@ -883,7 +1128,8 @@ fn worker(plane: TenantPlane, receiver: Receiver<Job>, tenant: &str, metrics: &A
                     None => Err((ErrorKind::Internal, "no plane to sleep".to_owned())),
                 };
                 let _ = reply.send(result);
-                break;
+                bounce_after_close(&receiver);
+                return;
             }
             Job::Shutdown { reply } => {
                 let taken = plane.take();
@@ -900,9 +1146,74 @@ fn worker(plane: TenantPlane, receiver: Receiver<Job>, tenant: &str, metrics: &A
                     None => Err((ErrorKind::Internal, "no plane to shut down".to_owned())),
                 };
                 let _ = reply.send(result);
-                break;
+                bounce_after_close(&receiver);
+                return;
             }
         }
+    }
+}
+
+/// The plane is closed. Every job still queued, or sent by a dispatcher holding a stale sender,
+/// is returned unexecuted (`Reply::Rerun`) so its dispatcher re-routes it to a fresh wake. Runs
+/// until the last sender clone is dropped: the fleet clears `live` as the sleep completes, and
+/// each dispatcher drops its clone after this reply. Lifecycle jobs (a second sleep, a removal)
+/// find the tenant already closed and report it.
+fn bounce_after_close(receiver: &Receiver<Job>) {
+    for job in receiver.iter() {
+        match job {
+            Job::Http { reply, .. } | Job::Mcp { reply, .. } => {
+                let _ = reply.send(Ok(Reply::Rerun));
+            }
+            Job::Sleep { reply } | Job::Shutdown { reply } => {
+                let _ = reply.send(Ok(Reply::Text("already closed\n".to_owned())));
+            }
+        }
+    }
+}
+
+/// The serverless lifecycle thread: graceful termination on the platform's stop signal, idle
+/// sleep, and scale-to-zero exit. Polls on a short tick; every action goes through the same
+/// sleep path the operator uses.
+fn lifecycle(
+    fleet: &Fleet,
+    running: &AtomicBool,
+    terminate: Option<&AtomicBool>,
+    serverless: crate::config::ServerlessConfig,
+    address: SocketAddr,
+) {
+    let idle = Duration::from_secs(serverless.idle_sleep_secs);
+    let exit_after = Duration::from_secs(serverless.exit_after_idle_secs);
+    let tick = Duration::from_millis(100);
+    let mut zero_since: Option<Instant> = None;
+    let stop = |reason: &str| {
+        trace("lifecycle_stop", &[("reason", reason.to_owned())]);
+        running.store(false, Ordering::SeqCst);
+        // Unblock accept() so serve() observes the flag.
+        let _ = TcpStream::connect(address);
+    };
+    while running.load(Ordering::SeqCst) {
+        if terminate.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            let report = fleet.sleep_all();
+            eprintln!("mutinyd: termination signal: every resident tenant slept\n{report}");
+            stop("signal");
+            return;
+        }
+        if !idle.is_zero() {
+            fleet.sleep_idle(idle);
+            if !exit_after.is_zero() {
+                if fleet.resident_count() == 0 {
+                    let since = *zero_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= exit_after {
+                        eprintln!("mutinyd: no tenant resident for {exit_after:?}; exiting (scale to zero)");
+                        stop("idle");
+                        return;
+                    }
+                } else {
+                    zero_since = None;
+                }
+            }
+        }
+        std::thread::sleep(tick);
     }
 }
 

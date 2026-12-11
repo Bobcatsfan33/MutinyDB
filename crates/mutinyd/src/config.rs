@@ -31,6 +31,28 @@ pub struct Config {
     pub checkpoint_every: u64,
     pub embedding: EmbeddingConfig,
     pub tenants: Vec<TenantConfig>,
+    /// Scale-to-zero (docs/SERVERLESS.md). Absent = today's behavior: tenants sleep only when
+    /// the operator says so, and the process runs until `/shutdown`.
+    #[serde(default)]
+    pub serverless: ServerlessConfig,
+}
+
+/// Scale-to-zero knobs. Both default to 0 (off).
+///
+/// - `idle_sleep_secs`: a resident tenant with no admitted request for this long is slept
+///   through the ordinary M7 path (drain, compact, checkpoint, close), so its next request wakes
+///   bounded from the checkpoint. Requests that race the sleep are re-dispatched, never dropped.
+/// - `exit_after_idle_secs`: once **no** tenant has been resident for this long, `mutinyd`
+///   exits 0. Every tenant is asleep with a checkpoint at that point, so a platform that starts
+///   a fresh process on the next request (Knative, Cloud Run, KEDA, systemd socket activation)
+///   wakes bounded, never through crash replay. Requires `idle_sleep_secs`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServerlessConfig {
+    #[serde(default)]
+    pub idle_sleep_secs: u64,
+    #[serde(default)]
+    pub exit_after_idle_secs: u64,
 }
 
 fn default_checkpoint_every() -> u64 {
@@ -177,6 +199,13 @@ impl Config {
         }
         if self.operator_token.trim().is_empty() {
             return fail("operator_token must be non-empty".to_owned());
+        }
+        if self.serverless.exit_after_idle_secs > 0 && self.serverless.idle_sleep_secs == 0 {
+            return fail(
+                "serverless.exit_after_idle_secs needs serverless.idle_sleep_secs: without idle \
+                 sleep no tenant ever leaves residency, so the process would never exit"
+                    .to_owned(),
+            );
         }
         let mut names = BTreeMap::new();
         for tenant in &self.tenants {
