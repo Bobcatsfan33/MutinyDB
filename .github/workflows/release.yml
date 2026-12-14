@@ -127,14 +127,25 @@ jobs:
       id-token: write
       attestations: write
       # download-artifact lists the run's artifacts through the REST API when no `name` is
-      # given. Job-level permissions REPLACE the workflow default, so without this the list
-      # call has no scope. The mutinydb-v0.1.0 release failed on exactly this step and cut no
-      # release; its logs are past retention, so this is belt-and-braces rather than a proven
-      # root cause, and the aggregate-checksums step below now fails loudly either way.
+      # given, and job-level permissions REPLACE the workflow default, so the list call needs
+      # this scope. It is NOT the reason mutinydb-v0.1.0 cut no release -- see the `pattern`
+      # below for what actually goes wrong, now that there are live logs to read.
       actions: read
     steps:
+      # Only our platform archives. Without a pattern this downloads EVERY artifact in the
+      # run, and docker/build-push-action silently uploads its own build record as
+      # `<owner>~<repo>~XXXXXX.dockerbuild`. On mutinydb-v0.1.1 all four `mutinydb-*` archives
+      # downloaded with verified digests and that fifth, unwanted artifact failed:
+      #
+      #     Unable to download artifact(s): Unable to download and extract artifact:
+      #     Artifact download failed after 5 retries.
+      #
+      # which failed the job and cut no release, exactly as on v0.1.0. The release has no use
+      # for a build record, so it should never have been fetching it: a release must not be
+      # able to fail on an artifact it does not need.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
+          pattern: mutinydb-*
           path: dist
           merge-multiple: true
       - name: aggregate checksums
