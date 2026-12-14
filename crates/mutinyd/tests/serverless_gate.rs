@@ -446,6 +446,44 @@ fn writes_under_continuous_forced_sleeps_are_exactly_once() {
     let _ = child.wait();
 }
 
+/// A restart is a handover, not an overlap.
+///
+/// `/shutdown` replies before the listener stops (docs/SERVERLESS.md), so an operator that
+/// waits for the reply and immediately starts a successor -- systemd `Restart=`, a Knative
+/// revision handover, `docker stop` then `docker run` -- can arrive while the predecessor is
+/// still dropping its data-directory lock. With a zero-patience `try_lock` that correct
+/// sequence is a coin flip: it took the M7 restart-and-enumerate gate red on `main` on
+/// 2026-12-13 while the same commit had passed on the 11th and 12th.
+///
+/// This drives the real sequence, without the `wait()` that would paper over the window, ten
+/// times. It is a scenario guard rather than a deterministic reproduction: the window is
+/// scheduling-dependent and does not open on an idle developer machine. The deterministic
+/// proof of the fix is in the PR -- holding the lock from another process, the pre-fix binary
+/// refuses immediately and the fixed binary waits and then serves.
+#[test]
+fn restarting_into_the_same_data_directory_is_not_a_race() {
+    let dir = tempfile::tempdir().expect("dir");
+    let config = write_config(dir.path(), 0, 0);
+
+    let (mut first, address) = spawn(&config);
+    write(address, "alpha", "evt-1", 1_000);
+    ok(address, "POST", "/shutdown", b"", Some(OPERATOR));
+
+    for round in 0..10 {
+        // Deliberately no `first.wait()`: the predecessor is on its way out and the successor
+        // starts now, which is exactly what a restart does and exactly what used to race.
+        let (next, next_address) = spawn(&config);
+        ok(next_address, "POST", "/shutdown", b"", Some(OPERATOR));
+        let status = first.wait().expect("waits");
+        assert!(
+            status.success(),
+            "predecessor of round {round} exits 0, got {status}"
+        );
+        first = next;
+    }
+    assert!(first.wait().expect("waits").success());
+}
+
 #[test]
 fn a_second_mutinyd_on_the_same_data_directory_is_refused() {
     // An overlapping rollout must not become a second writer.
