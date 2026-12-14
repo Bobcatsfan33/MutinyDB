@@ -607,20 +607,38 @@ impl MutinyServer {
             .write(true)
             .open(&lock_path)
             .map_err(|e| PlaneError::Internal(format!("{}: {e}", lock_path.display())))?;
-        match data_dir_lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(PlaneError::Internal(format!(
-                    "another mutinyd already serves {}: one writer per data directory \
-                     (docs/SERVERLESS.md)",
-                    config.data_dir.display()
-                )));
-            }
-            Err(std::fs::TryLockError::Error(e)) => {
-                return Err(PlaneError::Internal(format!(
-                    "{}: {e}",
-                    lock_path.display()
-                )));
+        // A restart is a handover, not an overlap. `/shutdown` replies before the listener
+        // stops (docs/SERVERLESS.md), so a caller that waits for the reply and immediately
+        // starts a successor -- systemd `Restart=`, a Knative revision handover, `docker stop`
+        // then `docker run`, or the M7 restart-and-enumerate gate -- can arrive while the
+        // predecessor is still dropping its lock. A zero-patience `try_lock` turns that correct
+        // sequence into a coin flip.
+        //
+        // So the lock is waited for, briefly and boundedly. This does NOT weaken "one writer
+        // per data directory": an overlapping rollout holds the lock for the life of the old
+        // process, so it is still refused, with the same message, once the window expires. The
+        // window only has to cover a predecessor that is already on its way out, which is a
+        // flag, a poke and a drop -- the drain itself finished before `/shutdown` replied.
+        let deadline = Instant::now() + LOCK_HANDOVER_WAIT;
+        loop {
+            match data_dir_lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(PlaneError::Internal(format!(
+                        "another mutinyd already serves {}: one writer per data directory \
+                         (docs/SERVERLESS.md)",
+                        config.data_dir.display()
+                    )));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(PlaneError::Internal(format!(
+                        "{}: {e}",
+                        lock_path.display()
+                    )));
+                }
             }
         }
         let listener = TcpListener::bind(&config.listen)
@@ -965,6 +983,11 @@ fn handle_connection(
 }
 
 /// How long one request may chase a tenant through sleeps before it is refused.
+/// How long `bind` waits for a predecessor to finish dropping its data-directory lock. Long
+/// enough for a process that is already exiting, far shorter than an overlapping rollout, which
+/// holds the lock for the life of the old process and is still refused.
+const LOCK_HANDOVER_WAIT: Duration = Duration::from_secs(5);
+
 const REDISPATCH_BUDGET: Duration = Duration::from_secs(60);
 
 enum Submitted {
