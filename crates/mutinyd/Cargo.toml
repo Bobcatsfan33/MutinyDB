@@ -6,7 +6,7 @@
 # on MD-7's external-KMS custody receipt. --help and /health report that state.
 [package]
 name = "mutinyd"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 publish = false
 description = "MutinyDB's one surface: SQL, typed, and MCP doors over one admission boundary."

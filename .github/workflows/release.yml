@@ -176,6 +176,52 @@ jobs:
             dist/SHA256SUMS
             dist/SHA256SUMS.sigstore.json
 
+      # Read the release back and check what is actually on it. `fail_on_unmatched_files`
+      # proves a local file matched a glob; it proves nothing about what the release ends up
+      # serving. Pharos shipped a 7 KB @getpharos/cli tarball containing only package.json,
+      # README and LICENSE because its release checked presence and never contents.
+      #
+      # So this downloads every asset back from the published release and asserts payload, not
+      # existence: each archive must carry a `mutinyd` executable of plausible size, and every
+      # archive must match the signed SHA256SUMS after the round trip. That also catches a
+      # truncated or wrong-file upload, which no local check can see.
+      - name: the published release serves what it claims (blocking)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$work" \
+            --pattern 'mutinydb-*.tar.gz' --pattern 'SHA256SUMS'
+
+          for platform in linux-x86_64 linux-aarch64 darwin-arm64 darwin-x86_64; do
+            archive="$work/mutinydb-${platform}.tar.gz"
+            if [ ! -s "$archive" ]; then
+              echo "::error::mutinydb-${platform}.tar.gz is absent or empty on the release"
+              exit 1
+            fi
+            # Extract and stat rather than parse `tar -tv`: the column holding the size moves
+            # between BSD and GNU tar, and a release guard that is itself platform-fragile is
+            # no guard at all. Extraction also proves the archive is readable, not just listable.
+            rm -rf "$work/x" && mkdir -p "$work/x"
+            tar -xzf "$archive" -C "$work/x" mutinyd 2>/dev/null || {
+              echo "::error::mutinydb-${platform}.tar.gz carries no mutinyd executable"
+              tar -tzf "$archive" || true
+              exit 1
+            }
+            bytes="$(wc -c < "$work/x/mutinyd" | tr -d ' ')"
+            if [ "$bytes" -lt 1000000 ]; then
+              echo "::error::mutinyd in mutinydb-${platform}.tar.gz is only ${bytes} B — not a real binary"
+              exit 1
+            fi
+            echo "mutinydb-${platform}.tar.gz: mutinyd is ${bytes} B"
+          done
+
+          # The round trip must still satisfy the manifest that was signed before upload.
+          cd "$work" && sha256sum -c SHA256SUMS
+          echo "every published archive matches the signed SHA256SUMS"
+
   installer-smoke:
     name: installer smoke (${{ matrix.os }})
     needs: github-release
